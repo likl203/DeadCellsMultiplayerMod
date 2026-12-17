@@ -187,16 +187,31 @@ public sealed class CoopAdvancedHardening :
             if (user?.itemMeta?.permanentItems == null || (!net.IsHost && net.id <= 0))
                 return;
 
-            var gains = ProgressByUser.GetOrCreateValue(user)
-                .ObserveLocal(GetLocalPermanentProgressIds(), MaxProgressGainsPerReport);
+            var progress = ProgressByUser.GetOrCreateValue(user);
+            // Journal every permanent unlock the local save gained (flasks, money/recycling
+            // upgrades, shop rerolls, backpacks, blueprints, runes, ...), not only mobility
+            // runes: cells spent on any of them are lost for a client when the host's world
+            // is torn down after a wipe, because a connected client never writes its own
+            // MSave. The rune whitelist stays only on the host->client RUNEPROG borrow path.
+            var permanentGains = progress.ObserveLocal(
+                GetAllLocalPermanentItemIds(user), MaxProgressGainsPerReport);
+            // The Collector's invest progress (new blueprint found, cells invested, unlocked)
+            // lives in itemProgress and is just as easy to lose for a non-host player.
+            var itemProgressGains = progress.ObserveLocalProgress(
+                GetLocalItemProgressSnapshot(user), MaxProgressGainsPerReport);
             _baselineUser = user;
-            if (gains == null)
+            var permanentCount = permanentGains?.Count ?? 0;
+            var progressCount = itemProgressGains?.Count ?? 0;
+            if (permanentCount == 0 && progressCount == 0)
                 return;
 
             // An immediate quit can precede the host's next world save. Journal
             // earned pickups on both sides, never the borrowed RUNEPROG snapshot.
-            WriteUnlockRecord(gains);
-            _log?.Information("[CoopAdvanced] Recorded {Count} local unlock(s) earned this session", gains.Count);
+            WriteUnlockRecord(permanentGains, itemProgressGains);
+            _log?.Information(
+                "[CoopAdvanced] Recorded {Count} local unlock(s) and {ProgressCount} collector progress change(s) earned this session",
+                permanentCount,
+                progressCount);
         }
         catch (Exception ex)
         {
@@ -209,33 +224,104 @@ public sealed class CoopAdvancedHardening :
     private static User? _unlockRecordRestoredUser;
     private static readonly object UnlockRecordSync = new();
 
+    /// <summary>Everything the local player earned during co-op that still has to reach their save.</summary>
+    private sealed class UnlockRecord
+    {
+        public HashSet<string> PermanentItems { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, ItemProgressSnapshot> ItemProgress { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool IsEmpty => PermanentItems.Count == 0 && ItemProgress.Count == 0;
+    }
+
     private static string GetUnlockRecordPath(int slot) =>
         LobbySession.GetAbsoluteSavePath(
             string.Create(
                 CultureInfo.InvariantCulture,
                 $"{LobbySession.MultiplayerSaveFolderName}/coop_unlocks_{slot}.json"));
 
-    private static HashSet<string> ReadUnlockRecord(int slot)
+    private static void AddPermanentRecordId(UnlockRecord record, string raw)
     {
-        var record = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (record.PermanentItems.Count >= MaxPermanentProgressItems)
+            return;
+        var id = SanitizePermanentItemId(raw ?? string.Empty);
+        if (id.Length > 0)
+            record.PermanentItems.Add(id);
+    }
+
+    private static void MergeItemProgressRecord(UnlockRecord record, string rawId, int investedCells, bool unlocked)
+    {
+        var id = SanitizePermanentItemId(rawId ?? string.Empty);
+        if (id.Length == 0)
+            return;
+        var incoming = new ItemProgressSnapshot(id, System.Math.Max(0, investedCells), unlocked);
+        if (record.ItemProgress.TryGetValue(id, out var existing))
+        {
+            record.ItemProgress[id] = new ItemProgressSnapshot(
+                id,
+                System.Math.Max(existing.InvestedCells, incoming.InvestedCells),
+                existing.Unlocked || incoming.Unlocked);
+            return;
+        }
+        if (record.ItemProgress.Count < MaxPermanentProgressItems)
+            record.ItemProgress[id] = incoming;
+    }
+
+    private static UnlockRecord ReadUnlockRecord(int slot)
+    {
+        var record = new UnlockRecord();
         try
         {
             var path = GetUnlockRecordPath(slot);
             if (!System.IO.File.Exists(path))
                 return record;
 
-            var stored = System.Text.Json.JsonSerializer.Deserialize<string[]>(System.IO.File.ReadAllText(path));
-            if (stored == null)
+            var text = System.IO.File.ReadAllText(path);
+            if (string.IsNullOrWhiteSpace(text))
                 return record;
 
-            foreach (var raw in stored)
+            using var doc = System.Text.Json.JsonDocument.Parse(text);
+            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array)
             {
-                if (record.Count >= MaxPermanentProgressItems)
-                    break;
+                // Legacy format: a bare string array of permanent item ids.
+                foreach (var element in doc.RootElement.EnumerateArray())
+                {
+                    if (element.ValueKind == System.Text.Json.JsonValueKind.String)
+                        AddPermanentRecordId(record, element.GetString() ?? string.Empty);
+                }
+                return record;
+            }
 
-                var id = SanitizePermanentItemId(raw ?? string.Empty);
-                if (id.Length > 0 && IsProgressPermanentItem(id))
-                    record.Add(id);
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                return record;
+
+            if (doc.RootElement.TryGetProperty("permanentItems", out var items) &&
+                items.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var element in items.EnumerateArray())
+                {
+                    if (element.ValueKind == System.Text.Json.JsonValueKind.String)
+                        AddPermanentRecordId(record, element.GetString() ?? string.Empty);
+                }
+            }
+
+            if (doc.RootElement.TryGetProperty("itemProgress", out var progress) &&
+                progress.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var element in progress.EnumerateArray())
+                {
+                    if (element.ValueKind != System.Text.Json.JsonValueKind.Object)
+                        continue;
+                    var id = element.TryGetProperty("itemId", out var idElement) &&
+                             idElement.ValueKind == System.Text.Json.JsonValueKind.String
+                        ? idElement.GetString() ?? string.Empty
+                        : string.Empty;
+                    var cells = 0;
+                    if (element.TryGetProperty("investedCells", out var cellsElement) &&
+                        cellsElement.TryGetInt32(out var parsedCells))
+                        cells = parsedCells;
+                    var unlocked = element.TryGetProperty("unlocked", out var unlockedElement) &&
+                                   unlockedElement.ValueKind == System.Text.Json.JsonValueKind.True;
+                    MergeItemProgressRecord(record, id, cells, unlocked);
+                }
             }
         }
         catch (Exception ex)
@@ -246,11 +332,11 @@ public sealed class CoopAdvancedHardening :
         return record;
     }
 
-    private static void WriteUnlockRecord(IEnumerable<string> ids)
+    private static void WriteUnlockRecord(IEnumerable<string>? permanentGains, IEnumerable<ItemProgressSnapshot>? progressGains)
     {
         try
         {
-            if (ids == null || !LobbySession.ShouldUseMultiplayerSaveStore())
+            if ((permanentGains == null && progressGains == null) || !LobbySession.ShouldUseMultiplayerSaveStore())
                 return;
 
             var slot = LobbySession.ResolveSaveSlotNumber(null);
@@ -258,12 +344,46 @@ public sealed class CoopAdvancedHardening :
             {
                 var record = ReadUnlockRecord(slot);
                 var changed = false;
-                foreach (var raw in ids)
+                if (permanentGains != null)
                 {
-                    var id = SanitizePermanentItemId(raw ?? string.Empty);
-                    if (id.Length == 0 || !IsProgressPermanentItem(id))
-                        continue;
-                    changed |= record.Add(id);
+                    foreach (var raw in permanentGains)
+                    {
+                        var id = SanitizePermanentItemId(raw ?? string.Empty);
+                        if (id.Length == 0 || record.PermanentItems.Count >= MaxPermanentProgressItems)
+                            continue;
+                        changed |= record.PermanentItems.Add(id);
+                    }
+                }
+
+                if (progressGains != null)
+                {
+                    foreach (var gain in progressGains)
+                    {
+                        var id = SanitizePermanentItemId(gain.ItemId ?? string.Empty);
+                        if (id.Length == 0)
+                            continue;
+                        var incoming = new ItemProgressSnapshot(
+                            id,
+                            System.Math.Max(0, gain.InvestedCells),
+                            gain.Unlocked);
+                        if (record.ItemProgress.TryGetValue(id, out var existing))
+                        {
+                            var merged = new ItemProgressSnapshot(
+                                id,
+                                System.Math.Max(existing.InvestedCells, incoming.InvestedCells),
+                                existing.Unlocked || incoming.Unlocked);
+                            if (merged != existing)
+                            {
+                                record.ItemProgress[id] = merged;
+                                changed = true;
+                            }
+                        }
+                        else if (record.ItemProgress.Count < MaxPermanentProgressItems)
+                        {
+                            record.ItemProgress[id] = incoming;
+                            changed = true;
+                        }
+                    }
                 }
 
                 if (!changed)
@@ -272,9 +392,23 @@ public sealed class CoopAdvancedHardening :
                 LobbySession.EnsureMultiplayerSaveFolderExists();
                 var path = GetUnlockRecordPath(slot);
                 var temp = path + ".tmp";
-                System.IO.File.WriteAllText(
-                    temp,
-                    System.Text.Json.JsonSerializer.Serialize(record.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
+                var payload = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["version"] = 2,
+                    ["permanentItems"] = record.PermanentItems
+                        .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                        .ToArray(),
+                    ["itemProgress"] = record.ItemProgress.Values
+                        .OrderBy(x => x.ItemId, StringComparer.OrdinalIgnoreCase)
+                        .Select(x => new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["itemId"] = x.ItemId,
+                            ["investedCells"] = x.InvestedCells,
+                            ["unlocked"] = x.Unlocked
+                        })
+                        .ToArray()
+                };
+                System.IO.File.WriteAllText(temp, System.Text.Json.JsonSerializer.Serialize(payload));
                 System.IO.File.Move(temp, path, overwrite: true);
             }
         }
@@ -319,10 +453,10 @@ public sealed class CoopAdvancedHardening :
                 return;
 
             _unlockRecordRestoredUser = user;
-            HashSet<string> record;
+            UnlockRecord record;
             lock (UnlockRecordSync)
                 record = ReadUnlockRecord(LobbySession.ResolveSaveSlotNumber(null));
-            if (record.Count == 0)
+            if (record.IsEmpty)
                 return;
 
             var meta = user.itemMeta ?? new ItemMetaManager(user);
@@ -330,15 +464,25 @@ public sealed class CoopAdvancedHardening :
             meta.permanentItems ??= (ArrayObj)ArrayUtils.CreateDyn().array;
             user.itemMeta = meta;
 
+            var progress = ProgressByUser.GetOrCreateValue(user);
             var restored = 0;
-            foreach (var id in record)
+            foreach (var id in record.PermanentItems)
             {
                 // A replay may have temporarily granted this ID before the record loaded.
-                ProgressByUser.GetOrCreateValue(user).RestoreLocal(id);
+                progress.RestoreLocal(id);
                 var hx = id.AsHaxeString();
                 if (!meta.hasPermanentItem(hx) && meta.addPermanentItem(hx))
                     restored++;
                 EnsureEarnedRuneInInventory(id);
+            }
+
+            foreach (var snap in record.ItemProgress.Values)
+            {
+                if (RestoreItemProgress(meta, snap))
+                    restored++;
+                progress.RestoreLocalProgress(snap);
+                if (snap.Unlocked)
+                    EnsureEarnedRuneInInventory(snap.ItemId);
             }
 
             if (restored > 0)
@@ -542,6 +686,164 @@ public sealed class CoopAdvancedHardening :
         return ids.Count == 0 ? string.Empty : string.Join(",", ids.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
     }
 
+    /// <summary>Puts one journaled Collector entry back into the local ItemMetaManager.</summary>
+    private static bool RestoreItemProgress(ItemMetaManager meta, ItemProgressSnapshot snap)
+    {
+        var changed = false;
+        var hx = snap.ItemId.AsHaxeString();
+
+        // An unlocked blueprint is normally present in permanentItems as well. Use the native
+        // unlock entry point when available so every side table the game keeps stays in sync.
+        if (snap.Unlocked)
+        {
+            var owned = false;
+            try { owned = meta.hasPermanentItem(hx); } catch { }
+            if (!owned)
+            {
+                try { owned = meta.unlockItem(hx); } catch { owned = false; }
+                if (!owned)
+                {
+                    try { owned = meta.addPermanentItem(hx); } catch { owned = false; }
+                }
+                changed |= owned;
+            }
+        }
+
+        var arr = meta.itemProgress;
+        ItemProgress? entry = null;
+        if (arr != null)
+        {
+            for (int i = 0; i < arr.length; i++)
+            {
+                if (arr.getDyn(i) is ItemProgress candidate &&
+                    string.Equals(candidate.itemId?.ToString(), snap.ItemId, StringComparison.OrdinalIgnoreCase))
+                {
+                    entry = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (entry == null)
+        {
+            if (snap.InvestedCells <= 0 && !snap.Unlocked)
+                return changed;
+            try
+            {
+                entry = new ItemProgress(hx);
+                entry.investedCells = System.Math.Max(0, snap.InvestedCells);
+                entry.unlocked = snap.Unlocked;
+                entry.isNew = snap.Unlocked;
+                if (arr == null)
+                {
+                    arr = (ArrayObj)ArrayUtils.CreateDyn().array;
+                    meta.itemProgress = arr;
+                }
+                arr.push(entry);
+                changed = true;
+            }
+            catch (Exception ex)
+            {
+                _log?.Warning("[CoopAdvanced] Could not recreate collector progress for {Id}: {Message}", snap.ItemId, ex.Message);
+            }
+            return changed;
+        }
+
+        try
+        {
+            if (snap.Unlocked && !entry.unlocked)
+            {
+                entry.unlocked = true;
+                entry.isNew = true;
+                changed = true;
+            }
+            if (snap.InvestedCells > entry.investedCells)
+            {
+                entry.investedCells = System.Math.Max(0, snap.InvestedCells);
+                changed = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.Warning("[CoopAdvanced] Could not update collector progress for {Id}: {Message}", snap.ItemId, ex.Message);
+        }
+
+        return changed;
+    }
+
+    /// <summary>Every permanent unlock currently on the local save, without the rune whitelist.</summary>
+    private static List<string> GetAllLocalPermanentItemIds(User user)
+    {
+        var result = new List<string>();
+        var arr = user?.itemMeta?.permanentItems;
+        if (arr == null)
+            return result;
+
+        try
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < arr.length; i++)
+            {
+                var id = SanitizePermanentItemId(arr.getDyn(i)?.ToString() ?? string.Empty);
+                if (id.Length == 0 || !seen.Add(id))
+                    continue;
+                result.Add(id);
+                if (result.Count >= MaxPermanentProgressItems)
+                    break;
+            }
+        }
+        catch
+        {
+        }
+
+        return result;
+    }
+
+    /// <summary>Snapshot of the local save's Collector item progress, keyed by item id.</summary>
+    private static Dictionary<string, ItemProgressSnapshot> GetLocalItemProgressSnapshot(User user)
+    {
+        var result = new Dictionary<string, ItemProgressSnapshot>(StringComparer.OrdinalIgnoreCase);
+        var arr = user?.itemMeta?.itemProgress;
+        if (arr == null)
+            return result;
+
+        try
+        {
+            for (int i = 0; i < arr.length; i++)
+            {
+                if (result.Count >= MaxPermanentProgressItems)
+                    break;
+                if (arr.getDyn(i) is not ItemProgress entry)
+                    continue;
+                var id = SanitizePermanentItemId(entry.itemId?.ToString() ?? string.Empty);
+                if (id.Length == 0)
+                    continue;
+
+                int cells;
+                bool unlocked;
+                try { cells = System.Math.Max(0, entry.investedCells); } catch { cells = 0; }
+                try { unlocked = entry.unlocked; } catch { unlocked = false; }
+
+                if (result.TryGetValue(id, out var existing))
+                {
+                    result[id] = new ItemProgressSnapshot(
+                        id,
+                        System.Math.Max(existing.InvestedCells, cells),
+                        existing.Unlocked || unlocked);
+                }
+                else
+                {
+                    result[id] = new ItemProgressSnapshot(id, cells, unlocked);
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return result;
+    }
+
     private static string GetLocalPermanentProgressSignature()
     {
         var ids = GetLocalPermanentProgressIds();
@@ -656,6 +958,11 @@ public sealed class CoopAdvancedHardening :
         return safe.Length <= MaxPermanentItemIdChars ? safe : safe[..MaxPermanentItemIdChars];
     }
 
+    /// <summary>
+    /// Filter for the host -> client RUNEPROG borrow snapshot only: shared mobility runes that
+    /// unlock the route in the host's world. It must NOT be used for the local unlock journal;
+    /// everything the local save earns is journaled there (<see cref="GetAllLocalPermanentItemIds"/>).
+    /// </summary>
     private static bool IsProgressPermanentItem(string id)
     {
         if (string.IsNullOrWhiteSpace(id))

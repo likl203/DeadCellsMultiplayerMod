@@ -37,13 +37,31 @@ namespace DeadCellsMultiplayerMod
             if (instance == null || hero == null || !instance._localFakeDead)
                 return;
 
-            // The exit cinematic must be the only owner of motion during the load.
-            // Keep the down state until onLevelChanged. A refused door can then resume
-            // normal downed maintenance when the transition watchdog releases it.
+            // A downed hero cannot walk through the exit: it has locked controls, frozen physics,
+            // a permanent corpse position snap in MaintainLocalFakeDeath and _targetable=false, so
+            // the native exit activation is refused (or undone next frame). When the teammate has
+            // no flask charge left to revive, that left the downed player stuck in the old level
+            // forever. Apply the exit penalty first, then clear the whole fake-death state so the
+            // native activation runs for a normal, controllable hero standing on the exit.
             instance.ApplyLocalDownedExitPenaltyIfNeededCore();
-            instance.StopLocalDeadCine();
-            instance.RestoreLocalHeroPhysics(hero);
+            instance.ResetFakeDeathState(
+                unlockLocalHero: true,
+                sendNetworkUpState: true,
+                clearRemoteDownedTracking: false,
+                clearDownedAnnouncements: false);
+            try { hero.cancelVelocities(); } catch { }
             try { hero.setPosCase(target.cx, target.cy, 0.5, 1.0); } catch { }
+            try { hero.cancelVelocities(); } catch { }
+            // Match a normal revive: never hand the exit a 1 HP survivor.
+            try
+            {
+                var targetLife = System.Math.Max(1, (int)System.Math.Ceiling(hero.maxLife * 0.5));
+                if (hero.life < targetLife)
+                    hero.life = targetLife;
+            }
+            catch
+            {
+            }
         }
 
         internal static bool IsRemotePlayerDowned(int userId)
