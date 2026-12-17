@@ -1,6 +1,6 @@
 <div align="center">
 
-English • [Русский](README_ru.md)
+English • [Русский](README_ru.md) • [简体中文](README_zh.md)
   
 </div>
 <h1>Dead Cells Multiplayer Mod</h1>
